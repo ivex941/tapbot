@@ -40,7 +40,7 @@ jobs:
         with:
           # pin the SDK to the version in mod.json (older tags have a broken
           # CCFileUtilsWin32.h that no longer compiles against current bindings)
-          sdk: v5.11.2
+          sdk: v6.1.0
           combine: true
           target: ${{ matrix.config.target }}
 
