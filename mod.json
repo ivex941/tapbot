@@ -1,9 +1,9 @@
 {
-  "geode": "5.11.2",
+  "geode": "6.1.0",
   "gd": {
-    "win": "2.2081"
+    "win": "2.2091"
   },
-  "version": "v1.2.1",
+  "version": "v1.2.2",
   "id": "zeozeozeo.zcblive",
   "name": "ZCB Live",
   "developer": "zeozeozeo",
