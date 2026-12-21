@@ -38,6 +38,186 @@ pub static mut BOT: Lazy<Box<Bot>> = Lazy::new(Box::<Bot>::default);
 
 const UI_SCALE_RANGE: RangeInclusive<f32> = 0.3..=5.0;
 
+// --- TapBot branding -------------------------------------------------------
+const TAPBOT_VERSION: &str = "1.0.0";
+const TAPBOT_REPO_URL: &str = "https://github.com/ivex941/tapbot";
+const TAPBOT_ISSUES_URL: &str = "https://github.com/ivex941/tapbot/issues";
+const ORIGINAL_REPO_URL: &str = "https://github.com/zeozeozeo/zcblive-geode";
+const LEGACY_DATA_DIR: &str = ".zcb";
+const DATA_DIR: &str = ".tapbot";
+
+// --- TapBot theme ----------------------------------------------------------
+const COL_BG: Color32 = Color32::from_rgb(18, 20, 26);
+const COL_PANEL: Color32 = Color32::from_rgb(24, 27, 35);
+const COL_CARD: Color32 = Color32::from_rgb(31, 35, 46);
+const COL_CARD_HOVER: Color32 = Color32::from_rgb(40, 45, 59);
+const COL_BORDER: Color32 = Color32::from_rgb(48, 54, 70);
+const COL_ACCENT: Color32 = Color32::from_rgb(45, 212, 191);
+const COL_ACCENT_DIM: Color32 = Color32::from_rgb(24, 96, 92);
+const COL_TEXT: Color32 = Color32::from_rgb(226, 230, 240);
+const COL_MUTED: Color32 = Color32::from_rgb(137, 146, 166);
+const COL_GOOD: Color32 = Color32::from_rgb(74, 222, 128);
+const COL_BAD: Color32 = Color32::from_rgb(248, 113, 113);
+
+/// Recursively copies a directory (used to carry ZCB Live data over to TapBot).
+fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let to = dst.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir_recursive(&entry.path(), &to)?;
+        } else {
+            std::fs::copy(entry.path(), &to)?;
+        }
+    }
+    Ok(())
+}
+
+/// If the user has data from ZCB Live (`.zcb`) but none for TapBot yet,
+/// copy it over once so configs and clickpacks carry over. The old folder is left untouched.
+fn migrate_legacy_data_dir() {
+    let (old, new) = (Path::new(LEGACY_DATA_DIR), Path::new(DATA_DIR));
+    if new.exists() || !old.is_dir() {
+        return;
+    }
+    log::info!("migrating data from {LEGACY_DATA_DIR} to {DATA_DIR}");
+    if let Err(e) = copy_dir_recursive(old, new) {
+        log::error!("failed to migrate {LEGACY_DATA_DIR} to {DATA_DIR}: {e}");
+    }
+}
+
+fn apply_theme(ctx: &egui::Context) {
+    ctx.style_mut(|style| {
+        let round = egui::Rounding::same(8.0);
+        let v = &mut style.visuals;
+        v.dark_mode = true;
+        v.panel_fill = COL_BG;
+        v.window_fill = COL_BG;
+        v.extreme_bg_color = Color32::from_rgb(13, 15, 20);
+        v.faint_bg_color = COL_PANEL;
+        v.window_rounding = egui::Rounding::same(14.0);
+        v.menu_rounding = round;
+        v.window_stroke = egui::Stroke::new(1.0, COL_BORDER);
+        v.hyperlink_color = COL_ACCENT;
+        v.selection.bg_fill = COL_ACCENT_DIM;
+        v.selection.stroke = egui::Stroke::new(1.0, COL_ACCENT);
+
+        v.widgets.noninteractive.bg_fill = COL_PANEL;
+        v.widgets.noninteractive.weak_bg_fill = COL_PANEL;
+        v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, COL_BORDER);
+        v.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, COL_TEXT);
+        v.widgets.noninteractive.rounding = round;
+
+        v.widgets.inactive.bg_fill = COL_CARD;
+        v.widgets.inactive.weak_bg_fill = COL_CARD;
+        v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, COL_BORDER);
+        v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, COL_TEXT);
+        v.widgets.inactive.rounding = round;
+
+        v.widgets.hovered.bg_fill = COL_CARD_HOVER;
+        v.widgets.hovered.weak_bg_fill = COL_CARD_HOVER;
+        v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, COL_ACCENT);
+        v.widgets.hovered.fg_stroke = egui::Stroke::new(1.5, Color32::WHITE);
+        v.widgets.hovered.rounding = round;
+
+        v.widgets.active.bg_fill = COL_ACCENT_DIM;
+        v.widgets.active.weak_bg_fill = COL_ACCENT_DIM;
+        v.widgets.active.bg_stroke = egui::Stroke::new(1.0, COL_ACCENT);
+        v.widgets.active.fg_stroke = egui::Stroke::new(2.0, Color32::WHITE);
+        v.widgets.active.rounding = round;
+
+        v.widgets.open.bg_fill = COL_CARD_HOVER;
+        v.widgets.open.weak_bg_fill = COL_CARD_HOVER;
+        v.widgets.open.bg_stroke = egui::Stroke::new(1.0, COL_BORDER);
+        v.widgets.open.rounding = round;
+
+        style.spacing.item_spacing = vec2(8.0, 7.0);
+        style.spacing.button_padding = vec2(10.0, 5.0);
+        style.spacing.interact_size.y = 24.0;
+        style.spacing.slider_width = 160.0;
+    });
+}
+
+/// A rounded "card" container used to group settings.
+fn card<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    egui::Frame::none()
+        .fill(COL_CARD)
+        .rounding(10.0)
+        .stroke(egui::Stroke::new(1.0, COL_BORDER))
+        .inner_margin(egui::Margin::same(12.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add_contents(ui)
+        })
+        .inner
+}
+
+/// Small muted uppercase label, used as a section caption.
+fn caption(ui: &mut egui::Ui, text: &str) {
+    ui.label(RichText::new(text).size(11.0).color(COL_MUTED));
+}
+
+/// Sidebar navigation button.
+fn nav_button(ui: &mut egui::Ui, current: &mut Stage, stage: Stage, label: &str) {
+    let selected = *current == stage;
+    let text = if selected {
+        RichText::new(label).strong().color(Color32::WHITE)
+    } else {
+        RichText::new(label).color(COL_MUTED)
+    };
+    let button = egui::Button::new(text)
+        .fill(if selected {
+            COL_ACCENT_DIM
+        } else {
+            Color32::TRANSPARENT
+        })
+        .stroke(egui::Stroke::NONE)
+        .rounding(8.0)
+        .min_size(vec2(112.0, 32.0));
+    if ui.add(button).clicked() {
+        *current = stage;
+    }
+}
+
+/// iOS-style on/off switch. Returns the response; `changed()` is set when toggled.
+fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
+    let size = vec2(40.0, 22.0);
+    let (rect, mut response) = ui.allocate_exact_size(size, egui::Sense::click());
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    if ui.is_rect_visible(rect) {
+        let how_on = ui.ctx().animate_bool(response.id, *on);
+        let radius = 0.5 * rect.height();
+        let track = if *on { COL_ACCENT } else { COL_CARD_HOVER };
+        ui.painter()
+            .rect(rect, radius, track, egui::Stroke::new(1.0, COL_BORDER));
+        let circle_x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), how_on);
+        let center = egui::pos2(circle_x, rect.center().y);
+        ui.painter()
+            .circle_filled(center, 0.72 * radius, Color32::WHITE);
+    }
+    response
+}
+
+/// Small colored status pill ("ON" / "OFF").
+fn status_pill(ui: &mut egui::Ui, on: bool) {
+    let (text, color) = if on {
+        ("ACTIVE", COL_GOOD)
+    } else {
+        ("OFF", COL_BAD)
+    };
+    egui::Frame::none()
+        .fill(color.gamma_multiply(0.18))
+        .rounding(10.0)
+        .inner_margin(egui::Margin::symmetric(8.0, 2.0))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(11.0).strong().color(color));
+        });
+}
+
 pub mod built_info {
     // generated by build.rs
     include!(concat!(env!("OUT_DIR"), "/built.rs"));
@@ -108,10 +288,10 @@ impl Default for Env {
 
 impl Env {
     pub fn load() -> Self {
-        let _ = std::fs::create_dir_all(".zcb")
-            .map_err(|e| log::error!("failed to create .zcb directory: {e}"));
+        let _ = std::fs::create_dir_all(".tapbot")
+            .map_err(|e| log::error!("failed to create .tapbot directory: {e}"));
 
-        let path = Path::new(".zcb/env.json");
+        let path = Path::new(".tapbot/env.json");
         if let Ok(f) = std::fs::File::open(path) {
             let env = serde_json::from_reader(f);
             if let Ok(env) = env {
@@ -132,10 +312,10 @@ impl Env {
     }
 
     pub fn save(&self) {
-        log::info!("writing .zcb/env.json");
+        log::info!("writing .tapbot/env.json");
         let mut env = self.clone();
         env.version = built_info::PKG_VERSION.to_string();
-        if let Ok(f) = std::fs::File::create(".zcb/env.json") {
+        if let Ok(f) = std::fs::File::create(".tapbot/env.json") {
             let _ = serde_json::to_writer_pretty(f, &env)
                 .map_err(|e| log::error!("failed to write env: {e}"));
         }
@@ -180,6 +360,7 @@ pub enum Stage {
     Clickpack,
     Audio,
     Options,
+    About,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Default)]
@@ -369,7 +550,7 @@ impl Default for Config {
 
 impl Config {
     pub fn load() -> Result<Self> {
-        let mut path = PathBuf::from(".zcb/");
+        let mut path = PathBuf::from(".tapbot/");
         log::debug!("creating directory {path:?}");
         std::fs::create_dir_all(&path)?;
         path.push("config.json");
@@ -395,13 +576,13 @@ impl Config {
     }
 
     pub fn save(&self) {
-        let Ok(f) = std::fs::File::create(".zcb/config.json") else {
+        let Ok(f) = std::fs::File::create(".tapbot/config.json") else {
             log::error!("failed to create config.json!");
             return;
         };
         let _ = serde_json::to_writer_pretty(f, self)
             .map_err(|e| log::error!("failed to write config: {e}"))
-            .map(|_| log::debug!("successfully saved config to \".zcb/config.json\""));
+            .map(|_| log::debug!("successfully saved config to \".tapbot/config.json\""));
     }
 }
 
@@ -491,6 +672,7 @@ pub struct Bot {
 
 impl Default for Bot {
     fn default() -> Self {
+        migrate_legacy_data_dir();
         let conf = Config::load().unwrap_or_default().fixup();
         let startup_buffer_size = conf.buffer_size;
         let now = Instant::now();
@@ -813,7 +995,7 @@ impl Bot {
                     for dirname in &self.clickpacks {
                         if dirname == name {
                             prev_join_handle = Some(preload_clickpack(
-                                PathBuf::from(".zcb").join("clickpacks").join(dirname),
+                                PathBuf::from(".tapbot").join("clickpacks").join(dirname),
                                 self.toasts.clone(),
                                 prev_join_handle,
                                 *load_for,
@@ -1089,7 +1271,7 @@ impl Bot {
     }
 
     fn reload_clickpacks(&mut self) -> Result<()> {
-        let path = Path::new(".zcb/clickpacks");
+        let path = Path::new(".tapbot/clickpacks");
         std::fs::create_dir_all(path)?;
         let dir = path.read_dir()?;
         let prev_clickpacks = std::mem::take(&mut self.clickpacks);
@@ -1155,10 +1337,10 @@ impl Bot {
         if self.env.is_first_launch {
             let modal = Modal::new(ctx, "first_launch_dialog");
             modal.show(|ui| {
-                modal.title(ui, "Welcome to ZCB Live!");
+                modal.title(ui, "Welcome to TapBot!");
                 modal.body_and_icon(
                     ui,
-                    "This seems to be your first time using ZCB Live.\n\
+                    "This seems to be your first time using TapBot.\n\
                     • Press 1 to open the menu\n\
                     • Press 2 to toggle the clickbot\n\
                     • Explore ClickpackDB to download new clickpacks\n\
@@ -1177,7 +1359,7 @@ impl Bot {
                         self.env.save();
                         modal.close();
                     }
-                    ui.hyperlink_to("Join the Discord server!", "https://discord.gg/BRVVVzxESu");
+                    ui.hyperlink_to("Report a bug", TAPBOT_ISSUES_URL);
                 });
             });
             modal.open();
@@ -1211,6 +1393,8 @@ impl Bot {
         // draw overlay
         let modal = Arc::new(Mutex::new(Modal::new(ctx, "global_modal")));
 
+        apply_theme(ctx);
+
         // remove tooltip delay
         ctx.style_mut(|s| {
             s.interaction.tooltip_delay = 0.0;
@@ -1224,36 +1408,7 @@ impl Bot {
             s.visuals.window_shadow = shadow;
         });
 
-        egui::Window::new("ZCB Live").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.conf.stage, Stage::Clickpack, "Clickpack");
-                ui.selectable_value(&mut self.conf.stage, Stage::Audio, "Audio");
-                ui.selectable_value(&mut self.conf.stage, Stage::Options, "Options");
-                // ui.selectable_value(&mut self.conf.stage, Stage::Cheats, "Cheats");
-            });
-            ui.separator();
-
-            egui::ScrollArea::both().show(ui, |ui| {
-                match self.conf.stage {
-                    Stage::Clickpack => self.show_clickpack_window(ui, modal.clone()),
-                    Stage::Audio => {
-                        if ui
-                            .checkbox(&mut self.conf.enabled, "Enable clickbot")
-                            .changed()
-                        {
-                            self.open_clickbot_toggle_toast();
-                            self.play_noise();
-                        }
-
-                        // ui.separator();
-                        ui.add_enabled_ui(self.conf.enabled, |ui| {
-                            self.show_audio_window(ui);
-                        });
-                    }
-                    Stage::Options => self.show_options_window(ui, ctx, modal.clone()),
-                };
-            });
-        });
+        self.show_main_window(ctx, modal.clone());
 
         // show clickpackdb, if open
         self.show_clickpackdb_window(ctx, modal.clone());
@@ -1266,6 +1421,216 @@ impl Bot {
         ) {
             self.toasts.lock().show(ctx);
         }
+    }
+
+    fn show_main_window(&mut self, ctx: &egui::Context, modal: Arc<Mutex<Modal>>) {
+        let frame = egui::Frame::window(&ctx.style())
+            .fill(COL_BG)
+            .rounding(14.0)
+            .stroke(egui::Stroke::new(1.0, COL_BORDER))
+            .inner_margin(egui::Margin::same(14.0));
+
+        egui::Window::new("TapBot")
+            .title_bar(false)
+            .frame(frame)
+            .resizable(false)
+            .collapsible(false)
+            .default_pos([60.0, 60.0])
+            .show(ctx, |ui| {
+                // fixed width keeps the layout stable (and lets the header right-align)
+                ui.set_width(540.0);
+
+                self.show_header(ui);
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(4.0);
+
+                ui.horizontal_top(|ui| {
+                    // sidebar
+                    ui.vertical(|ui| {
+                        ui.set_width(112.0);
+                        let stage = &mut self.conf.stage;
+                        nav_button(ui, stage, Stage::Clickpack, "Clickpack");
+                        nav_button(ui, stage, Stage::Audio, "Audio");
+                        nav_button(ui, stage, Stage::Options, "Options");
+                        nav_button(ui, stage, Stage::About, "About");
+                    });
+                    ui.add_space(8.0);
+
+                    // content
+                    ui.vertical(|ui| {
+                        ui.set_width(410.0);
+                        egui::ScrollArea::both()
+                            .max_height(470.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| match self.conf.stage {
+                                Stage::Clickpack => self.show_clickpack_page(ui, modal.clone()),
+                                Stage::Audio => self.show_audio_page(ui),
+                                Stage::Options => {
+                                    card(ui, |ui| self.show_options_window(ui, ctx, modal.clone()))
+                                }
+                                Stage::About => self.show_about_page(ui),
+                            });
+                    });
+                });
+
+                ui.add_space(4.0);
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.label(RichText::new("Based on").size(11.0).color(COL_MUTED));
+                    ui.hyperlink_to(RichText::new("ZCB Live").size(11.0), ORIGINAL_REPO_URL);
+                    ui.label(
+                        RichText::new("by zeozeozeo (Unlicense)")
+                            .size(11.0)
+                            .color(COL_MUTED),
+                    );
+                });
+            });
+    }
+
+    fn show_header(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            // logo mark
+            let (rect, _) = ui.allocate_exact_size(vec2(32.0, 32.0), egui::Sense::hover());
+            let center = rect.center();
+            ui.painter().rect_filled(rect, 9.0, COL_ACCENT);
+            ui.painter()
+                .circle_stroke(center, 9.0, egui::Stroke::new(2.0, COL_BG));
+            ui.painter().circle_filled(center, 3.5, COL_BG);
+
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.label(
+                    RichText::new("TapBot")
+                        .size(20.0)
+                        .strong()
+                        .color(Color32::WHITE),
+                );
+                ui.label(
+                    RichText::new(format!("v{TAPBOT_VERSION}"))
+                        .size(11.0)
+                        .color(COL_MUTED),
+                );
+            });
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // hide-menu button (an X drawn by hand, so it doesn't depend on font glyphs)
+                let (rect, resp) = ui.allocate_exact_size(vec2(22.0, 22.0), egui::Sense::click());
+                let color = if resp.hovered() { COL_TEXT } else { COL_MUTED };
+                let stroke = egui::Stroke::new(1.6, color);
+                let r = rect.shrink(6.0);
+                ui.painter()
+                    .line_segment([r.left_top(), r.right_bottom()], stroke);
+                ui.painter()
+                    .line_segment([r.right_top(), r.left_bottom()], stroke);
+                if resp.on_hover_text("Hide menu").clicked() {
+                    self.conf.hidden = true;
+                }
+
+                ui.add_space(6.0);
+                if toggle_switch(ui, &mut self.conf.enabled)
+                    .on_hover_text("Enable or disable the clickbot")
+                    .changed()
+                {
+                    self.open_clickbot_toggle_toast();
+                    self.play_noise();
+                }
+                status_pill(ui, self.conf.enabled);
+            });
+        });
+    }
+
+    fn show_clickpack_page(&mut self, ui: &mut egui::Ui, modal: Arc<Mutex<Modal>>) {
+        card(ui, |ui| {
+            caption(ui, "ACTIVE CLICKPACK");
+            if self.is_loading_clickpack() {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new());
+                    ui.label("Loading clickpack…");
+                });
+            } else if self.clickpack.name.is_empty() {
+                ui.label(RichText::new("None loaded").size(17.0).strong());
+                ui.label(
+                    RichText::new("Pick one below, or download one from ClickpackDB")
+                        .color(COL_MUTED),
+                );
+            } else {
+                ui.label(
+                    RichText::new(self.clickpack.name.clone())
+                        .size(17.0)
+                        .strong(),
+                );
+                ui.label(
+                    RichText::new(format!("{} sounds", self.clickpack.num_sounds))
+                        .color(COL_MUTED),
+                );
+            }
+        });
+        ui.add_space(8.0);
+        card(ui, |ui| self.show_clickpack_window(ui, modal));
+    }
+
+    fn show_audio_page(&mut self, ui: &mut egui::Ui) {
+        card(ui, |ui| {
+            if !self.conf.enabled {
+                ui.label(
+                    RichText::new("The clickbot is off. Use the switch in the header to enable it.")
+                        .color(COL_MUTED),
+                );
+            }
+            let enabled = self.conf.enabled;
+            ui.add_enabled_ui(enabled, |ui| {
+                self.show_audio_window(ui);
+            });
+        });
+    }
+
+    fn show_about_page(&mut self, ui: &mut egui::Ui) {
+        card(ui, |ui| {
+            ui.label(
+                RichText::new("TapBot")
+                    .size(22.0)
+                    .strong()
+                    .color(COL_ACCENT),
+            );
+            ui.label(RichText::new(format!("Version {TAPBOT_VERSION}")).color(COL_MUTED));
+            ui.add_space(4.0);
+            ui.label(
+                "A realistic clickbot for Geometry Dash: platformer support, pitch and \
+                volume variation, adjustable timings and a built-in clickpack database.",
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.hyperlink_to("GitHub", TAPBOT_REPO_URL);
+                ui.hyperlink_to("Report a bug", TAPBOT_ISSUES_URL);
+            });
+        });
+        ui.add_space(8.0);
+        card(ui, |ui| {
+            caption(ui, "CREDITS");
+            ui.label(
+                "TapBot is based on ZCB Live by zeozeozeo, which is released into the \
+                public domain under the Unlicense. Thank you to the original author!",
+            );
+            ui.hyperlink_to("ZCB Live on GitHub", ORIGINAL_REPO_URL);
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(
+                    "TapBot is an unofficial fork. It is not affiliated with or endorsed \
+                    by the original author.",
+                )
+                .size(12.0)
+                .color(COL_MUTED),
+            );
+        });
+        ui.add_space(8.0);
+        card(ui, |ui| {
+            caption(ui, "TIPS");
+            ui.label("• Hotkeys can be changed in Options > Shortcuts");
+            ui.label("• Your ZCB Live clickpacks and settings are carried over automatically");
+            ui.label("• Disable the original ZCB Live mod, or every click will play twice");
+        });
     }
 
     #[cfg(not(feature = "geode"))]
@@ -1406,12 +1771,12 @@ impl Bot {
                     self.conf.save();
                     self.toasts
                         .lock()
-                        .add(Toast::success("Saved configuration to .zcb/config.json"));
+                        .add(Toast::success("Saved configuration to .tapbot/config.json"));
                 }
                 ui.style_mut().spacing.item_spacing.x = 4.0;
                 if ui
                     .button("Load")
-                    .on_hover_text("Load the config from .zcb/config.json")
+                    .on_hover_text("Load the config from .tapbot/config.json")
                     .clicked()
                 {
                     let conf = Config::load();
@@ -1420,7 +1785,7 @@ impl Bot {
                         self.apply_config();
                         self.toasts
                             .lock()
-                            .add(Toast::success("Loaded configuration from .zcb/config.json"));
+                            .add(Toast::success("Loaded configuration from .tapbot/config.json"));
                     } else if let Err(e) = conf {
                         show_error_dialog(modal.clone(), "Failed to load config!", &e.to_string());
                     }
@@ -1441,19 +1806,17 @@ impl Bot {
                 }
                 if ui
                     .button("Open folder")
-                    .on_hover_text("Open .zcb folder")
+                    .on_hover_text("Open .tapbot folder")
                     .clicked()
                 {
-                    let _ = std::fs::create_dir_all(".zcb")
-                        .map_err(|e| log::error!("failed to create .zcb: {e}"));
-                    let _ = Command::new("explorer").arg(".zcb").spawn().map_err(|e| {
+                    let _ = std::fs::create_dir_all(".tapbot")
+                        .map_err(|e| log::error!("failed to create .tapbot: {e}"));
+                    let _ = Command::new("explorer").arg(".tapbot").spawn().map_err(|e| {
                         show_error_dialog(modal, "Failed to open folder!", &e.to_string());
                     });
                 }
             });
         });
-        ui.hyperlink_to("Join the Discord server!", "https://discord.gg/BRVVVzxESu");
-        ui.allocate_space(ui.available_size() - vec2(0.0, 280.0));
     }
 
     fn get_device(&mut self) -> Device {
@@ -1982,7 +2345,7 @@ impl Bot {
                 for dirname in &self.clickpacks {
                     let is_loading_clickpack = self.is_loading_clickpack.clone();
                     let load_for = self.conf.load_clickpack_for;
-                    let path = PathBuf::from(".zcb").join("clickpacks").join(dirname);
+                    let path = PathBuf::from(".tapbot").join("clickpacks").join(dirname);
                     if ui
                         .selectable_label(&self.clickpack.name == dirname, dirname)
                         .clicked()
@@ -2051,7 +2414,7 @@ impl Bot {
             if self.clickpack.num_sounds != 0 {
                 ui.label(format!("Selected clickpack: \"{}\"", self.clickpack.name));
             } else {
-                ui.label("…or put clickpacks in .zcb/clickpacks");
+                ui.label("…or put clickpacks in .tapbot/clickpacks");
             }
         });
         false
@@ -2102,10 +2465,10 @@ impl Bot {
             if !self.clickpacks.is_empty() {
                 help_text(
                     ui,
-                    "If there's no folders inside .zcb/clickpacks,\n\
+                    "If there's no folders inside .tapbot/clickpacks,\n\
                     there will be an option to choose the clickpack manually",
                     |ui| {
-                        ui.label("Put clickpacks in .zcb/clickpacks");
+                        ui.label("Put clickpacks in .tapbot/clickpacks");
                     },
                 );
             }
@@ -2113,15 +2476,15 @@ impl Bot {
             let show_open_folder = |ui: &mut egui::Ui| {
                 if ui
                     .button("Open folder")
-                    .on_hover_text("Open .zcb/clickpacks")
+                    .on_hover_text("Open .tapbot/clickpacks")
                     .clicked()
                 {
-                    let _ = std::fs::create_dir_all(".zcb/clickpacks")
-                        .map_err(|e| log::error!("failed to create .zcb/clickpacks: {e}"));
+                    let _ = std::fs::create_dir_all(".tapbot/clickpacks")
+                        .map_err(|e| log::error!("failed to create .tapbot/clickpacks: {e}"));
                     let _ = Command::new("explorer")
-                        .arg(".zcb\\clickpacks")
+                        .arg(".tapbot\\clickpacks")
                         .spawn()
-                        .map_err(|e| log::error!("failed to open .zcb/clickpacks: {e}"));
+                        .map_err(|e| log::error!("failed to open .tapbot/clickpacks: {e}"));
                 }
             };
 
@@ -2162,7 +2525,7 @@ impl Bot {
         ui.collapsing("ClickpackDB", |ui| {
             ui.label(
                 "ClickpackDB is a collection of 300+ clickpacks \
-                that can be easily downloaded from within ZCB Live.",
+                that can be easily downloaded from within TapBot.",
             );
             if self.clickpack_db_open {
                 if ui

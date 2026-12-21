@@ -1,6 +1,6 @@
-# Donations
+# Support the original author
 
-Donations are appreciated :)
+TapBot would not exist without ZCB Live. If you enjoy it, please consider supporting zeozeozeo, who wrote the original mod:
 
 * [Ko-fi](https://ko-fi.com/zeozeozeo)
 * [Liberapay](https://liberapay.com/zeo)

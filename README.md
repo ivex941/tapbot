@@ -1,26 +1,30 @@
-# ZCB Live for Geode
+# TapBot
 
-ZCB Live is a next-generation Geometry Dash clickbot.
+TapBot is a clickbot for Geometry Dash: it plays realistic click sounds while you play or while a bot plays for you.
+
+TapBot is based on [ZCB Live](https://github.com/zeozeozeo/zcblive-geode) by zeozeozeo, released under the Unlicense (public domain). This is an unofficial fork and is not affiliated with the original author.
 
 # Features
 
-- Easy to use
+- Redesigned menu
 - Platformer mode support
 - ClickpackDB integration: download clickpacks ingame
 - Pitch variation, volume changes, adjustable timings
 - Works with any bot
 - Realistic click sound algorithm
 - Configurable keybinds
+- Imports your ZCB Live settings and clickpacks automatically
 
-# ClickpackDB
+# Getting started
 
-A regularly updated collection of 300+ clickpacks available ingame.
+- Press `1` to open or hide the menu, `2` to toggle the clickbot (both can be changed in `Options` > `Shortcuts`)
+- `Clickpack` > `ClickpackDB` > `Open ClickpackDB...` to download clickpacks
+- Disable the original ZCB Live mod if you have it installed, otherwise every click will play twice
 
-- `Clickpack` > `ClickpackDB` > `Open ClickpackDB...`
+# Moving over from ZCB Live
 
-# Discord community
+On first launch, TapBot copies your `.zcb` folder (settings and clickpacks) to `.tapbot`. The old folder is left untouched.
 
-Join the Discord server for support, clickpacks, video sharing, ...
+# Links
 
-- https://discord.gg/clickbot
-- https://discord.gg/BRVVVzxESu
+- Source code and bug reports: https://github.com/ivex941/tapbot

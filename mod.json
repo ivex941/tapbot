@@ -3,14 +3,15 @@
   "gd": {
     "win": "2.2091"
   },
-  "version": "v1.2.2",
-  "id": "zeozeozeo.zcblive",
-  "name": "ZCB Live",
-  "developer": "zeozeozeo",
-  "description": "A next-generation Geometry Dash clickbot",
+  "version": "v1.0.0",
+  "id": "ivex941.tapbot",
+  "name": "TapBot",
+  "developer": "ivex941",
+  "description": "A realistic clickbot for Geometry Dash, based on ZCB Live",
+  "repository": "https://github.com/ivex941/tapbot",
   "issues": {
-    "info": "Report any bugs/suggestions in the Discord server.",
-    "url": "https://discord.gg/BRVVVzxESu"
+    "info": "Report bugs and suggestions on GitHub.",
+    "url": "https://github.com/ivex941/tapbot/issues"
   },
   "tags": ["music", "utility", "cheat"]
 }
