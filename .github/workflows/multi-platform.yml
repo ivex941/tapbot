@@ -69,7 +69,10 @@ jobs:
         run: |
           FILE=$(find "${{ steps.build.outputs.build-output }}" -name '*.geode' | head -n 1)
           echo "Releasing $FILE"
-          gh release create "${{ github.ref_name }}" "$FILE" \
-            --repo "${{ github.repository }}" \
-            --title "TapBot ${{ github.ref_name }}" \
-            --notes "TapBot ${{ github.ref_name }} for Geometry Dash 2.2091 (Geode 6.1.0+). Based on ZCB Live by zeozeozeo (Unlicense). Unofficial fork. Put the .geode file in Geometry Dash/geode/mods/ and disable the original ZCB Live mod. See the changelog in the repository for details."
+          if ! gh release view "${{ github.ref_name }}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release create "${{ github.ref_name }}" \
+              --repo "${{ github.repository }}" \
+              --title "TapBot ${{ github.ref_name }}" \
+              --notes "TapBot ${{ github.ref_name }} for Geometry Dash 2.2091 (Geode 6.1.0+). Based on ZCB Live by zeozeozeo (Unlicense)."
+          fi
+          gh release upload "${{ github.ref_name }}" "$FILE" --clobber --repo "${{ github.repository }}"
