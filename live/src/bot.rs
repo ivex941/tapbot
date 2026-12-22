@@ -2,6 +2,7 @@
 use crate::{game::PlayLayer, hooks};
 
 use crate::{
+    clickmaker as cm,
     clickpack::{Button, ClickType, Clickpack, LoadClickpackFor, Pitch, Timings, VolumeSettings},
     utils,
 };
@@ -137,6 +138,92 @@ fn apply_theme(ctx: &egui::Context) {
         style.spacing.interact_size.y = 24.0;
         style.spacing.slider_width = 160.0;
     });
+}
+
+// --- Clickpack maker (state + small helpers; the engine lives in clickmaker.rs) -------------
+const COL_AMBER: Color32 = Color32::from_rgb(251, 191, 36);
+const MAX_RECORDING_SECS: usize = 600;
+
+struct LoadedRecording {
+    path: PathBuf,
+    frames: Vec<cm::Frame>,
+    sample_rate: u32,
+    wave: Vec<f32>,
+}
+
+#[derive(Default)]
+pub struct MakerState {
+    path: Option<PathBuf>,
+    frames: Option<Arc<Vec<cm::Frame>>>,
+    sample_rate: u32,
+    /// peak amplitude per timeline bucket, for the waveform view
+    wave: Vec<f32>,
+    params: cm::Params,
+    analysis: Option<cm::Analysis>,
+    name: String,
+    status: String,
+    dirty: bool,
+    loading: Arc<AtomicBool>,
+    inbox: Arc<Mutex<Option<Result<LoadedRecording, String>>>>,
+    preview: Option<Mixer>,
+}
+
+fn wave_peaks(frames: &[cm::Frame], buckets: usize) -> Vec<f32> {
+    let n = frames.len();
+    (0..buckets)
+        .map(|b| {
+            let s = (b * n / buckets).min(n);
+            let e = (((b + 1) * n / buckets).max(s + 1)).min(n);
+            frames[s..e]
+                .iter()
+                .fold(0.0f32, |m, f| m.max(f[0].abs()).max(f[1].abs()))
+        })
+        .collect()
+}
+
+fn sanitize_pack_name(s: &str) -> String {
+    let n: String = s
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == ' ' || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let n = n.trim().to_string();
+    if n.is_empty() {
+        "My Clickpack".to_string()
+    } else {
+        n
+    }
+}
+
+fn classify_label(m: cm::ClassifyMode) -> &'static str {
+    match m {
+        cm::ClassifyMode::Auto => "Auto-detect",
+        cm::ClassifyMode::Alternating => "Alternating (press, release, ...)",
+        cm::ClassifyMode::AllClicks => "All clicks",
+        cm::ClassifyMode::AllReleases => "All releases",
+    }
+}
+
+fn grade_mode_label(m: cm::GradeMode) -> &'static str {
+    match m {
+        cm::GradeMode::Timing => "By timing (like the clickbot)",
+        cm::GradeMode::Loudness => "By loudness",
+        cm::GradeMode::None => "No grading (all regular)",
+    }
+}
+
+fn grade_label(g: cm::Grade) -> &'static str {
+    match g {
+        cm::Grade::Hard => "hard",
+        cm::Grade::Regular => "regular",
+        cm::Grade::Soft => "soft",
+        cm::Grade::Micro => "micro",
+    }
 }
 
 /// A rounded "card" container used to group settings.
@@ -360,6 +447,7 @@ pub enum Stage {
     Clickpack,
     Audio,
     Options,
+    Maker,
     About,
 }
 
@@ -639,6 +727,7 @@ pub struct Bot {
     pub prev_conf: Config,
     pub last_conf_save: Instant,
     pub mixer: Mixer,
+    pub maker: MakerState,
     #[cfg(not(feature = "geode"))]
     pub playlayer: PlayLayer,
     pub prev_times: ClickTimes,
@@ -681,6 +770,7 @@ impl Default for Bot {
             prev_conf: conf,
             last_conf_save: now,
             mixer: Mixer::new(),
+            maker: MakerState::default(),
             #[cfg(not(feature = "geode"))]
             playlayer: PlayLayer::NULL,
             prev_times: ClickTimes::default(),
@@ -1423,6 +1513,490 @@ impl Bot {
         }
     }
 
+    fn maker_pick_file(&mut self) {
+        let Some(path) = FileDialog::new()
+            .add_filter("Audio", &["wav", "mp3", "ogg", "flac"])
+            .pick_file()
+        else {
+            return;
+        };
+        self.maker.status = "Loading recording...".to_string();
+        self.maker.loading.store(true, Ordering::Relaxed);
+        let inbox = self.maker.inbox.clone();
+        let loading = self.maker.loading.clone();
+        std::thread::spawn(move || {
+            let result = kittyaudio::Sound::from_path(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|snd| {
+                    let sample_rate = snd.sample_rate();
+                    if snd.frames.len() > sample_rate as usize * MAX_RECORDING_SECS {
+                        return Err(format!(
+                            "the recording is longer than {} minutes, please trim it first",
+                            MAX_RECORDING_SECS / 60
+                        ));
+                    }
+                    let frames: Vec<cm::Frame> =
+                        snd.frames.iter().map(|f| [f.left, f.right]).collect();
+                    let wave = wave_peaks(&frames, 400);
+                    Ok(LoadedRecording {
+                        path,
+                        frames,
+                        sample_rate,
+                        wave,
+                    })
+                });
+            *inbox.lock() = Some(result);
+            loading.store(false, Ordering::Relaxed);
+        });
+    }
+
+    fn maker_analyze(&mut self) {
+        if let Some(frames) = &self.maker.frames {
+            let a = cm::analyze(frames, self.maker.sample_rate, &self.maker.params);
+            self.maker.status = if a.clips.is_empty() {
+                "No clicks found. Try a lower threshold or a louder recording.".to_string()
+            } else {
+                format!(
+                    "Found {} sounds ({} clicks, {} releases)",
+                    a.clips.len(),
+                    a.presses(),
+                    a.releases()
+                )
+            };
+            self.maker.analysis = Some(a);
+        }
+    }
+
+    fn maker_play_clip(&mut self, idx: usize) {
+        let (Some(frames), Some(a)) = (&self.maker.frames, &self.maker.analysis) else {
+            return;
+        };
+        let Some(clip) = a.clips.get(idx) else {
+            return;
+        };
+        let gain = cm::export_gain(a, &self.maker.params);
+        let data = cm::render_clip(frames, clip, a.sample_rate, &self.maker.params, gain);
+        let kf: Vec<kittyaudio::Frame> = data
+            .iter()
+            .map(|f| kittyaudio::Frame {
+                left: f[0],
+                right: f[1],
+            })
+            .collect();
+        let sound = kittyaudio::Sound::from_frames(a.sample_rate, &kf);
+        let mixer = self.maker.preview.get_or_insert_with(|| {
+            let mut m = Mixer::new();
+            m.init();
+            m
+        });
+        mixer.play(sound);
+    }
+
+    fn maker_export(&mut self, modal: Arc<Mutex<Modal>>) {
+        let (Some(frames), Some(analysis)) = (self.maker.frames.clone(), self.maker.analysis.clone())
+        else {
+            return;
+        };
+        let base = sanitize_pack_name(&self.maker.name);
+        let root = PathBuf::from(DATA_DIR).join("clickpacks");
+        let mut name = base.clone();
+        let mut n = 2;
+        while root.join(&name).exists() {
+            name = format!("{base} {n}");
+            n += 1;
+        }
+        let dir = root.join(&name);
+        match cm::export(&frames, &analysis, &dir, &self.maker.params) {
+            Ok(summary) => {
+                log::info!("exported clickpack {name:?}: {summary:?}");
+                self.maker.status = format!(
+                    "Created '{name}' with {} sounds{}",
+                    summary.files,
+                    if summary.wrote_noise { " and background noise" } else { "" }
+                );
+                let _ = self.reload_clickpacks();
+
+                // load the new clickpack right away
+                let is_loading_clickpack = self.is_loading_clickpack.clone();
+                let load_for = self.conf.load_clickpack_for;
+                let system = self.system;
+                let modal_moved = modal.clone();
+                std::thread::spawn(move || {
+                    Self::load_clickpack_thread(
+                        |e| {
+                            show_error_dialog(
+                                modal_moved.clone(),
+                                "Failed to load clickpack!",
+                                &e.to_string(),
+                            );
+                        },
+                        &dir,
+                        is_loading_clickpack,
+                        load_for,
+                        *system,
+                    );
+                    unsafe { BOT.env.update(ClickpackEnv::Name(name), load_for) };
+                });
+            }
+            Err(e) => show_error_dialog(modal, "Failed to create clickpack!", &e.to_string()),
+        }
+    }
+
+    fn show_maker_page(&mut self, ui: &mut egui::Ui, modal: Arc<Mutex<Modal>>) {
+        // pick up a finished background load
+        let incoming = self.maker.inbox.lock().take();
+        if let Some(result) = incoming {
+            match result {
+                Ok(l) => {
+                    self.maker.name = l
+                        .path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "My Clickpack".to_string());
+                    self.maker.path = Some(l.path);
+                    self.maker.frames = Some(Arc::new(l.frames));
+                    self.maker.sample_rate = l.sample_rate;
+                    self.maker.wave = l.wave;
+                    self.maker_analyze();
+                }
+                Err(e) => self.maker.status = format!("Failed to load the file: {e}"),
+            }
+        }
+
+        // --- import ---
+        card(ui, |ui| {
+            caption(ui, "CLICKPACK MAKER");
+            ui.label(
+                "Record yourself clicking (a keyboard or mouse, ideally in a quiet room), \
+                import the recording, and TapBot cuts it into clicks and releases for you.",
+            );
+            ui.add_space(4.0);
+            let loading = self.maker.loading.load(Ordering::Relaxed);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!loading, egui::Button::new("Import recording..."))
+                    .clicked()
+                {
+                    self.maker_pick_file();
+                }
+                if loading {
+                    ui.add(egui::Spinner::new());
+                } else if let Some(p) = &self.maker.path {
+                    let file = p
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    ui.label(RichText::new(file).color(COL_MUTED));
+                }
+            });
+            if !self.maker.status.is_empty() {
+                ui.label(RichText::new(self.maker.status.clone()).color(COL_MUTED));
+            }
+            ui.label(
+                RichText::new("Supports WAV, MP3, OGG and FLAC, up to 10 minutes.")
+                    .size(11.0)
+                    .color(COL_MUTED),
+            );
+        });
+
+        if self.maker.analysis.is_none() {
+            return;
+        }
+        ui.add_space(8.0);
+
+        // --- timeline ---
+        card(ui, |ui| {
+            caption(ui, "RECORDING");
+            let (resp, painter) =
+                ui.allocate_painter(vec2(ui.available_width(), 72.0), egui::Sense::hover());
+            let rect = resp.rect;
+            painter.rect_filled(rect, 6.0, COL_BG);
+            let mid = rect.center().y;
+            let half = rect.height() * 0.5 - 4.0;
+            let buckets = self.maker.wave.len().max(1) as f32;
+            for (i, &pk) in self.maker.wave.iter().enumerate() {
+                let x = rect.left() + (i as f32 + 0.5) / buckets * rect.width();
+                let h = pk.sqrt().min(1.0) * half;
+                painter.line_segment(
+                    [egui::pos2(x, mid - h), egui::pos2(x, mid + h)],
+                    egui::Stroke::new(1.0, COL_MUTED.gamma_multiply(0.6)),
+                );
+            }
+            if let (Some(a), Some(frames)) = (&self.maker.analysis, &self.maker.frames) {
+                let total = frames.len().max(1) as f32;
+                for c in &a.clips {
+                    let x = rect.left() + c.onset as f32 / total * rect.width();
+                    let col = if c.is_press { COL_ACCENT } else { COL_AMBER };
+                    let col = if c.enabled { col } else { col.gamma_multiply(0.25) };
+                    painter.line_segment(
+                        [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
+                        egui::Stroke::new(1.5, col),
+                    );
+                }
+            }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.label(RichText::new("|").color(COL_ACCENT).strong());
+                ui.label(RichText::new("click").size(12.0).color(COL_MUTED));
+                ui.add_space(8.0);
+                ui.label(RichText::new("|").color(COL_AMBER).strong());
+                ui.label(RichText::new("release").size(12.0).color(COL_MUTED));
+                if let (Some(a), Some(f)) = (&self.maker.analysis, &self.maker.frames) {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "{:.1}s, noise floor {:.0} dB",
+                            f.len() as f32 / a.sample_rate.max(1) as f32,
+                            a.noise_floor_db
+                        ))
+                        .size(12.0)
+                        .color(COL_MUTED),
+                    );
+                }
+            });
+        });
+        ui.add_space(8.0);
+
+        // --- settings ---
+        let mut changed = false;
+        card(ui, |ui| {
+            let p = &mut self.maker.params;
+            egui::CollapsingHeader::new(RichText::new("Detection settings").strong())
+                .default_open(false)
+                .show(ui, |ui| {
+                    changed |= ui
+                        .add(
+                            egui::Slider::new(&mut p.sensitivity_db, 4.0..=30.0)
+                                .text("Threshold")
+                                .suffix(" dB"),
+                        )
+                        .on_hover_text(
+                            "How far above the background noise a sound must be.\n\
+                            Lower = detects quieter sounds (and more noise).",
+                        )
+                        .changed();
+                    changed |= ui
+                        .add(
+                            egui::Slider::new(&mut p.min_gap_ms, 5.0..=150.0)
+                                .text("Min gap")
+                                .suffix(" ms"),
+                        )
+                        .on_hover_text("Sounds closer together than this count as one.")
+                        .changed();
+                    changed |= ui
+                        .add(
+                            egui::Slider::new(&mut p.pre_roll_ms, 0.0..=15.0)
+                                .text("Pre-roll")
+                                .suffix(" ms"),
+                        )
+                        .on_hover_text("Audio kept before each click starts.")
+                        .changed();
+                    changed |= ui
+                        .add(
+                            egui::Slider::new(&mut p.max_len_ms, 50.0..=600.0)
+                                .text("Max length")
+                                .suffix(" ms"),
+                        )
+                        .changed();
+                    changed |= ui
+                        .add(
+                            egui::Slider::new(&mut p.fade_out_ms, 0.0..=50.0)
+                                .text("Fade out")
+                                .suffix(" ms"),
+                        )
+                        .changed();
+                    changed |= ui
+                        .add(
+                            egui::Slider::new(&mut p.min_clip_ms, 2.0..=50.0)
+                                .text("Min length")
+                                .suffix(" ms"),
+                        )
+                        .on_hover_text("Drops sounds shorter than this.")
+                        .changed();
+
+                    ui.add_space(4.0);
+                    egui::ComboBox::from_label("Press / release")
+                        .selected_text(classify_label(p.classify))
+                        .show_ui(ui, |ui| {
+                            for m in [
+                                cm::ClassifyMode::Auto,
+                                cm::ClassifyMode::Alternating,
+                                cm::ClassifyMode::AllClicks,
+                                cm::ClassifyMode::AllReleases,
+                            ] {
+                                changed |= ui
+                                    .selectable_value(&mut p.classify, m, classify_label(m))
+                                    .changed();
+                            }
+                        });
+                    egui::ComboBox::from_label("Hard / soft")
+                        .selected_text(grade_mode_label(p.grade))
+                        .show_ui(ui, |ui| {
+                            for m in [
+                                cm::GradeMode::Timing,
+                                cm::GradeMode::Loudness,
+                                cm::GradeMode::None,
+                            ] {
+                                changed |= ui
+                                    .selectable_value(&mut p.grade, m, grade_mode_label(m))
+                                    .changed();
+                            }
+                        });
+                    if p.grade == cm::GradeMode::Timing {
+                        ui.horizontal(|ui| {
+                            ui.label("Hard after");
+                            changed |= ui
+                                .add(
+                                    DragValue::new(&mut p.timings.0)
+                                        .clamp_range(0.5..=10.0)
+                                        .speed(0.05)
+                                        .suffix(" s"),
+                                )
+                                .changed();
+                            ui.label("regular after");
+                            changed |= ui
+                                .add(
+                                    DragValue::new(&mut p.timings.1)
+                                        .clamp_range(0.05..=2.0)
+                                        .speed(0.01)
+                                        .suffix(" s"),
+                                )
+                                .changed();
+                            ui.label("soft after");
+                            changed |= ui
+                                .add(
+                                    DragValue::new(&mut p.timings.2)
+                                        .clamp_range(0.005..=0.5)
+                                        .speed(0.005)
+                                        .suffix(" s"),
+                                )
+                                .changed();
+                        });
+                    }
+                    ui.add_space(2.0);
+                    ui.checkbox(&mut p.normalize, "Normalize volume")
+                        .on_hover_text("Makes the loudest sound peak at -1 dBFS.");
+                    changed |= ui
+                        .checkbox(&mut p.extract_noise, "Extract background noise")
+                        .on_hover_text("Saves a quiet part of the recording as noise.wav.")
+                        .changed();
+                });
+        });
+        if changed {
+            self.maker.dirty = true;
+        }
+        // re-analyze once the slider is let go
+        if self.maker.dirty && !ui.input(|i| i.pointer.any_down()) {
+            self.maker.dirty = false;
+            self.maker_analyze();
+        }
+        ui.add_space(8.0);
+
+        // --- detected sounds ---
+        let mut play: Option<usize> = None;
+        let mut flip: Option<usize> = None;
+        card(ui, |ui| {
+            caption(ui, "DETECTED SOUNDS");
+            ui.label(
+                RichText::new(
+                    "Untick a sound to leave it out, or switch click/release if it was guessed wrong.",
+                )
+                .size(12.0)
+                .color(COL_MUTED),
+            );
+            if let Some(a) = self.maker.analysis.as_mut() {
+                let sr = a.sample_rate;
+                let total = a.clips.len();
+                egui::ScrollArea::vertical()
+                    .id_source("maker_clips")
+                    .max_height(220.0)
+                    .auto_shrink([false, true])
+                    .show_rows(ui, 26.0, total, |ui, range| {
+                        for i in range {
+                            let c = &mut a.clips[i];
+                            ui.horizontal(|ui| {
+                                ui.checkbox(&mut c.enabled, "");
+                                ui.label(
+                                    RichText::new(format!("{:7.3}s", c.time_secs(sr)))
+                                        .monospace()
+                                        .color(COL_MUTED),
+                                );
+                                let (txt, col) = if c.is_press {
+                                    ("click", COL_ACCENT)
+                                } else {
+                                    ("release", COL_AMBER)
+                                };
+                                if ui
+                                    .add(
+                                        egui::Button::new(RichText::new(txt).color(col))
+                                            .min_size(vec2(64.0, 0.0)),
+                                    )
+                                    .on_hover_text("Switch between click and release")
+                                    .clicked()
+                                {
+                                    flip = Some(i);
+                                }
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} {:.0} dB",
+                                        grade_label(c.grade),
+                                        c.peak_db
+                                    ))
+                                    .color(COL_MUTED),
+                                );
+                                if ui.small_button("Play").clicked() {
+                                    play = Some(i);
+                                }
+                            });
+                        }
+                    });
+            }
+        });
+        if let Some(i) = flip {
+            if let Some(a) = self.maker.analysis.as_mut() {
+                a.clips[i].is_press = !a.clips[i].is_press;
+                cm::regrade(a, &self.maker.params);
+            }
+        }
+        if let Some(i) = play {
+            self.maker_play_clip(i);
+        }
+        ui.add_space(8.0);
+
+        // --- export ---
+        let mut do_export = false;
+        card(ui, |ui| {
+            caption(ui, "CREATE CLICKPACK");
+            ui.horizontal(|ui| {
+                ui.label("Name");
+                ui.text_edit_singleline(&mut self.maker.name);
+            });
+            let count = self
+                .maker
+                .analysis
+                .as_ref()
+                .map_or(0, |a| a.clips.iter().filter(|c| c.enabled).count());
+            let button = egui::Button::new(
+                RichText::new(format!("Create clickpack ({count} sounds)"))
+                    .strong()
+                    .color(COL_BG),
+            )
+            .fill(COL_ACCENT)
+            .min_size(vec2(220.0, 30.0));
+            if ui.add_enabled(count > 0, button).clicked() {
+                do_export = true;
+            }
+            ui.label(
+                RichText::new("It is saved to .tapbot/clickpacks and loaded right away.")
+                    .size(12.0)
+                    .color(COL_MUTED),
+            );
+        });
+        if do_export {
+            self.maker_export(modal);
+        }
+    }
+
     fn show_main_window(&mut self, ctx: &egui::Context, modal: Arc<Mutex<Modal>>) {
         let frame = egui::Frame::window(&ctx.style())
             .fill(COL_BG)
@@ -1453,6 +2027,7 @@ impl Bot {
                         nav_button(ui, stage, Stage::Clickpack, "Clickpack");
                         nav_button(ui, stage, Stage::Audio, "Audio");
                         nav_button(ui, stage, Stage::Options, "Options");
+                        nav_button(ui, stage, Stage::Maker, "Maker");
                         nav_button(ui, stage, Stage::About, "About");
                     });
                     ui.add_space(8.0);
@@ -1469,6 +2044,7 @@ impl Bot {
                                 Stage::Options => {
                                     card(ui, |ui| self.show_options_window(ui, ctx, modal.clone()))
                                 }
+                                Stage::Maker => self.show_maker_page(ui, modal.clone()),
                                 Stage::About => self.show_about_page(ui),
                             });
                     });

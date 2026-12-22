@@ -1,4 +1,5 @@
 mod bot;
+mod clickmaker;
 mod clickpack;
 
 #[cfg(not(feature = "geode"))]
